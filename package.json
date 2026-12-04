@@ -1,0 +1,12 @@
+{
+  "name": "jotoast-render-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Render video vertikal 9:16 dari konsep editing (FFmpeg)",
+  "scripts": {
+    "render": "node src/cli.js",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=18" }
+}

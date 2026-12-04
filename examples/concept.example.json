@@ -1,0 +1,6 @@
+{
+  "clips": [
+    { "clipId": "c1", "startSeconds": 0, "endSeconds": 4, "overlayText": "Rice Bowl Chicken Pop", "transition": "fade" },
+    { "clipId": "c2", "startSeconds": 1, "endSeconds": 5, "overlayText": "Lada Hitam", "transition": "cut" }
+  ]
+}
