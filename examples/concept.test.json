@@ -1,0 +1,7 @@
+{
+  "clips": [
+    { "clipId": "c1", "startSeconds": 0, "endSeconds": 4, "overlayText": "Toast 8 ribu, kejunya lumer banget!", "transition": "flash", "badge": "Rp8.000" },
+    { "clipId": "c2", "startSeconds": 0, "endSeconds": 4, "overlayText": "Rice bowl lada hitam", "transition": "cut" },
+    { "clipId": "c1", "startSeconds": 4, "endSeconds": 7, "overlayText": "Yuk mampir ke Jo Toast", "transition": "fade" }
+  ]
+}
