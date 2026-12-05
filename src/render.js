@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const WIDTH = 720;
 export const HEIGHT = 1280;
@@ -26,6 +27,20 @@ export const BRAND = {
   address: 'Jl. Raya Telang, Barat Medan Cafe',
   contact: 'WA 0896-7575-5295  |  @Jotoast',
 };
+
+// Logo: bawaan assets/logo.png di folder render worker, bisa diganti lewat env LOGO_PATH.
+// Kalau file tidak ada, tampilan kembali memakai teks "JO TOAST".
+const DEFAULT_LOGO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'logo.png');
+const LOGO_CORNER = { w: 190, h: 120, x: 36, y: 48 }; // kotak maksimum logo kecil di pojok atas
+const LOGO_OUTRO = { w: 460, h: 420, top: 128 }; // kotak logo besar di kartu penutup
+
+export function defaultLogoPath() {
+  return process.env.LOGO_PATH || DEFAULT_LOGO;
+}
+
+function resolveLogo(p) {
+  return p && existsSync(p) ? path.resolve(p) : null;
+}
 
 // ---------- utilitas ----------
 
@@ -178,7 +193,7 @@ async function textFilters({ lines, style, size, dur, workDir, fontPath, y0, nam
 
 // ---------- satu potongan ----------
 
-async function renderSegment({ clip, file, index, workDir, fontPath }) {
+async function renderSegment({ clip, file, index, workDir, fontPath, logoPath }) {
   const { duration: fileDuration, hasAudio } = await probe(file);
   if (!fileDuration) throw new Error(`Durasi klip ${clip.clipId} tidak terbaca.`);
 
@@ -215,18 +230,23 @@ async function renderSegment({ clip, file, index, workDir, fontPath }) {
     audioFilters.push(`afade=t=in:st=0:d=${FADE_SECONDS}`, `afade=t=out:st=${fadeOutAt}:d=${FADE_SECONDS}`);
   }
 
-  // label merek kecil di pojok atas
-  await writeFile(path.join(workDir, `brand${index}.txt`), BRAND.tag, 'utf8');
-  filters.push(
-    `drawtext=fontfile='${filterPath(fontPath)}':textfile='brand${index}.txt':expansion=none` +
-      ':fontsize=26:fontcolor=white@0.85:borderw=3:bordercolor=black@0.6:x=36:y=60',
-  );
+  // Filter yang digambar di atas logo (teks, lencana). Logo ditempel sebelum bagian ini.
+  const post = [];
+
+  // label merek di pojok atas: logo kalau ada, kalau tidak teks "JO TOAST"
+  if (!logoPath) {
+    await writeFile(path.join(workDir, `brand${index}.txt`), BRAND.tag, 'utf8');
+    post.push(
+      `drawtext=fontfile='${filterPath(fontPath)}':textfile='brand${index}.txt':expansion=none` +
+        ':fontsize=26:fontcolor=white@0.85:borderw=3:bordercolor=black@0.6:x=36:y=60',
+    );
+  }
 
   // teks utama: potongan pertama jadi "hook" yang lebih besar dan berkotak kuning
   const isHook = index === 0;
   const lines = wrapMax3(clip.overlayText, isHook ? 14 : 16);
   if (lines.length) {
-    filters.push(
+    post.push(
       ...(await textFilters({
         lines,
         style: isHook ? 'sticker' : 'outline',
@@ -246,7 +266,7 @@ async function renderSegment({ clip, file, index, workDir, fontPath }) {
     await writeFile(path.join(workDir, `badge${index}.txt`), badgeLine, 'utf8');
     const d = num(dur);
     const inP = 'min(max((t-0.5)/0.3,0),1)';
-    filters.push(
+    post.push(
       `drawtext=fontfile='${filterPath(fontPath)}':textfile='badge${index}.txt':expansion=none` +
         `:fontsize=46:fontcolor=white:box=1:boxcolor=${RED}:boxborderw=14` +
         `:x='w-text_w-40-80*pow(1-${inP},3)':y=${Math.round(HEIGHT * 0.14)}` +
@@ -257,9 +277,23 @@ async function renderSegment({ clip, file, index, workDir, fontPath }) {
   const out = `seg${index}.mp4`;
   const args = ['-y', '-ss', start.toFixed(3), '-t', dur.toFixed(3), '-i', file];
   if (!hasAudio) args.push('-f', 'lavfi', '-t', dur.toFixed(3), '-i', 'anullsrc=r=44100:cl=stereo');
+
+  let videoArgs;
+  if (logoPath) {
+    const logoIdx = hasAudio ? 1 : 2;
+    args.push('-loop', '1', '-i', logoPath);
+    const graph =
+      `[0:v]${filters.join(',')}[base];` +
+      `[${logoIdx}:v]scale=w=${LOGO_CORNER.w}:h=${LOGO_CORNER.h}:force_original_aspect_ratio=decrease,format=rgba[lg];` +
+      `[base][lg]overlay=x=${LOGO_CORNER.x}:y=${LOGO_CORNER.y}:format=auto,${[...post, 'null'].join(',')}[vout]`;
+    videoArgs = ['-filter_complex', graph, '-map', '[vout]'];
+  } else {
+    videoArgs = ['-map', '0:v:0', '-vf', [...filters, ...post].join(',')];
+  }
+
   args.push(
-    '-map', '0:v:0', '-map', hasAudio ? '0:a:0' : '1:a:0',
-    '-vf', filters.join(','), '-af', audioFilters.join(','),
+    ...videoArgs, '-map', hasAudio ? '0:a:0' : '1:a:0',
+    '-af', audioFilters.join(','),
     '-t', dur.toFixed(3),
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-pix_fmt', 'yuv420p', '-r', String(FPS),
     '-threads', '2',
@@ -272,13 +306,14 @@ async function renderSegment({ clip, file, index, workDir, fontPath }) {
 
 // ---------- kartu penutup (logo, slogan, alamat) ----------
 
-async function renderOutro({ outro, index, workDir, fontPath }) {
+async function renderOutro({ outro, index, workDir, fontPath, logoPath }) {
   const o = { ...BRAND, ...(typeof outro === 'object' && outro ? outro : {}) };
   const dur = OUTRO_SECONDS;
   const d = num(dur);
   const ff = filterPath(fontPath);
   const parts = [
-    { key: 'title', text: o.title, size: 96, color: ACCENT, y: 0.36, at: 0.1 },
+    // judul teks hanya dipakai kalau tidak ada logo
+    { key: 'title', text: logoPath ? '' : o.title, size: 96, color: ACCENT, y: 0.36, at: 0.1 },
     { key: 'slogan', text: o.slogan, size: 38, color: 'white', y: 0.48, at: 0.35 },
     { key: 'addr', text: o.address, size: 32, color: 'white@0.9', y: 0.62, at: 0.6 },
     { key: 'contact', text: o.contact, size: 32, color: ACCENT, y: 0.68, at: 0.8 },
@@ -300,13 +335,31 @@ async function renderOutro({ outro, index, workDir, fontPath }) {
   }
 
   const out = `seg${index}.mp4`;
+  const args = [
+    '-y',
+    '-f', 'lavfi', '-t', d, '-i', `color=c=${DARK}:s=${WIDTH}x${HEIGHT}:r=${FPS}`,
+    '-f', 'lavfi', '-t', d, '-i', 'anullsrc=r=44100:cl=stereo',
+  ];
+  let videoArgs;
+  if (logoPath) {
+    args.push('-loop', '1', '-i', logoPath);
+    const { w, h, top } = LOGO_OUTRO;
+    const inP = 'min(max((t-0.1)/0.4,0),1)';
+    const graph =
+      `[2:v]scale=w=${w}:h=${h}:force_original_aspect_ratio=decrease,format=rgba,` +
+      `fade=t=in:st=0.1:d=0.4:alpha=1,fade=t=out:st=${num(dur - 0.15)}:d=0.15:alpha=1[lg];` +
+      `[0:v][lg]overlay=x='(W-w)/2':y='${top}+(${h}-h)/2+40*pow(1-${inP},3)':format=auto,` +
+      `${filters.join(',')},setsar=1[vout]`;
+    videoArgs = ['-filter_complex', graph, '-map', '[vout]'];
+  } else {
+    videoArgs = ['-vf', `${filters.join(',')},setsar=1`];
+  }
   await run(
     'ffmpeg',
     [
-      '-y',
-      '-f', 'lavfi', '-t', d, '-i', `color=c=${DARK}:s=${WIDTH}x${HEIGHT}:r=${FPS}`,
-      '-f', 'lavfi', '-t', d, '-i', 'anullsrc=r=44100:cl=stereo',
-      '-vf', `${filters.join(',')},setsar=1`,
+      ...args,
+      ...videoArgs,
+      ...(logoPath ? ['-map', '1:a:0'] : []),
       '-t', d,
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-pix_fmt', 'yuv420p', '-r', String(FPS),
       '-threads', '2',
@@ -349,6 +402,8 @@ async function addMusic({ videoPath, musicPath, totalSeconds, workDir }) {
  * @param {Record<string,string>} opts.clipFiles  peta clipId -> path file video
  * @param {string} opts.outPath  path MP4 hasil
  * @param {string} [opts.musicPath]  file musik latar (default: env MUSIC_PATH). Kosong = tanpa musik.
+ * @param {string} [opts.logoPath]  file logo PNG transparan (default: env LOGO_PATH atau assets/logo.png).
+ *   Kalau file tidak ada, dipakai teks "JO TOAST".
  * @returns {Promise<{outPath: string, durationSeconds: number, segments: number}>}
  */
 export async function renderVideo({
@@ -357,6 +412,7 @@ export async function renderVideo({
   outPath,
   fontPath = defaultFontPath(),
   musicPath = process.env.MUSIC_PATH,
+  logoPath = defaultLogoPath(),
 }) {
   const clips = concept?.clips ?? [];
   if (clips.length === 0) throw new Error('Konsep editing tidak punya potongan klip.');
@@ -369,6 +425,7 @@ export async function renderVideo({
     if (!existsSync(f)) throw new Error(`File tidak ditemukan: ${f}`);
   }
   const useMusic = Boolean(musicPath) && existsSync(musicPath);
+  const logo = resolveLogo(logoPath);
 
   const workDir = await mkdtemp(path.join(os.tmpdir(), 'jotoast-render-'));
   try {
@@ -382,11 +439,14 @@ export async function renderVideo({
           index: i,
           workDir,
           fontPath,
+          logoPath: logo,
         }),
       );
     }
     if (concept.outro !== false && process.env.OUTRO !== 'off') {
-      segments.push(await renderOutro({ outro: concept.outro, index: clips.length, workDir, fontPath }));
+      segments.push(
+        await renderOutro({ outro: concept.outro, index: clips.length, workDir, fontPath, logoPath: logo }),
+      );
     }
 
     const listBody = segments.map((s) => `file '${s.file}'`).join('\n');
