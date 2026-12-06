@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +44,20 @@ const DEFAULT_MUSIC = path.resolve(path.dirname(fileURLToPath(import.meta.url)),
 const DEFAULT_LOGO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'logo.png');
 const LOGO_CORNER = { w: 190, h: 120, x: 36, y: 100 }; // kotak maksimum logo kecil di pojok atas
 const LOGO_OUTRO = { w: 460, h: 420, top: 128 }; // kotak logo besar di kartu penutup
+
+// Musik: kalau ada folder assets/music berisi lagu, satu lagu dipilih acak tiap render.
+// Kalau folder itu tidak ada atau kosong, dipakai assets/music.mp3.
+const MUSIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'music');
+
+function pickMusic() {
+  try {
+    const files = readdirSync(MUSIC_DIR).filter((f) => /\.(mp3|m4a|wav)$/i.test(f));
+    if (files.length) return path.join(MUSIC_DIR, files[Math.floor(Math.random() * files.length)]);
+  } catch {
+    // folder tidak ada: pakai musik tunggal
+  }
+  return DEFAULT_MUSIC;
+}
 
 export function defaultLogoPath() {
   return process.env.LOGO_PATH || DEFAULT_LOGO;
@@ -600,7 +614,7 @@ export async function renderVideo({
   clipFiles,
   outPath,
   fontPath = defaultFontPath(),
-  musicPath = process.env.MUSIC_PATH || DEFAULT_MUSIC,
+  musicPath = process.env.MUSIC_PATH || pickMusic(),
   logoPath = defaultLogoPath(),
   voiceoverPath = null,
 }) {
@@ -615,6 +629,7 @@ export async function renderVideo({
     if (!existsSync(f)) throw new Error(`File tidak ditemukan: ${f}`);
   }
   const useMusic = Boolean(musicPath) && existsSync(musicPath);
+  if (useMusic) console.log(`[render] musik: ${path.basename(musicPath)}`);
   const logo = await resolveLogo(logoPath);
 
   const workDir = await mkdtemp(path.join(os.tmpdir(), 'jotoast-render-'));
