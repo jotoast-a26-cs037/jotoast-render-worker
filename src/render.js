@@ -15,6 +15,16 @@ const OUTRO_SECONDS = 2.4;
 const ACCENT = '0xFFD23F'; // kuning toast
 const DARK = '0x1B1B1B';
 const RED = '0xE63946';
+const SAFE_BOTTOM = 0.72; // teks utama tidak boleh melewati 72% tinggi layar (area bawah tertutup UI TikTok/IG)
+const BAR_H = 8; // tinggi bar progres di bawah
+const SLIDE_SECONDS = 0.28;
+
+// Tingkat render per potongan, dari paling lengkap ke paling sederhana.
+// full    : semua efek (logo, bar, whoosh, slide/flash, gerak kamera)
+// safe    : tanpa logo, bar, whoosh, dan slide/flash (teks merek biasa)
+// minimal : tanpa gerak kamera dan koreksi warna, teks tetap ada
+// bare    : hanya potong dan skala, tanpa teks (supaya video tetap jadi)
+const MODES = ['full', 'safe', 'minimal', 'bare'];
 
 // Dipakai kalau clip tidak menyebut efek: gerak bergantian supaya tiap potongan terasa beda.
 const AUTO_EFFECTS = ['punch', 'zoom_in', 'pan', 'zoom_out'];
@@ -30,28 +40,71 @@ export const BRAND = {
 
 // Logo: bawaan assets/logo.png di folder render worker, bisa diganti lewat env LOGO_PATH.
 // Kalau file tidak ada, tampilan kembali memakai teks "JO TOAST".
+const DEFAULT_MUSIC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'music.mp3');
 const DEFAULT_LOGO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'logo.png');
-const LOGO_CORNER = { w: 190, h: 120, x: 36, y: 48 }; // kotak maksimum logo kecil di pojok atas
+const LOGO_CORNER = { w: 190, h: 120, x: 36, y: 100 }; // kotak maksimum logo kecil di pojok atas
 const LOGO_OUTRO = { w: 460, h: 420, top: 128 }; // kotak logo besar di kartu penutup
 
 export function defaultLogoPath() {
   return process.env.LOGO_PATH || DEFAULT_LOGO;
 }
 
-function resolveLogo(p) {
-  return p && existsSync(p) ? path.resolve(p) : null;
+// Logo dipakai hanya kalau file ada dan bisa dibaca sebagai gambar. File rusak bisa membuat FFmpeg menggantung.
+async function resolveLogo(p) {
+  if (!p || !existsSync(p)) return null;
+  try {
+    const { stdout } = await run(
+      'ffprobe',
+      ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', p],
+      { timeoutMs: 15000 },
+    );
+    const [w, h] = stdout.trim().split(',').map(Number);
+    if (!(w > 0 && h > 0)) throw new Error('bukan file gambar yang valid');
+    return path.resolve(p);
+  } catch (err) {
+    console.warn(`[render] logo tidak bisa dibaca, dipakai teks merek: ${err.message}`);
+    return null;
+  }
 }
 
 // ---------- utilitas ----------
 
+// Mengambil baris yang kemungkinan besar menjelaskan penyebab gagal dari keluaran FFmpeg.
+function summarizeError(stderr) {
+  const lines = String(stderr)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const key = lines.filter((l) =>
+    /(error|invalid|unable|cannot|could not|no such|not found|failed|unknown|missing|unsupported|mismatch)/i.test(l),
+  );
+  const picked = (key.length ? key : lines).slice(0, 6).concat(key.length ? [] : []);
+  const tail = lines.slice(-3);
+  return [...new Set([...picked, ...tail])].join(' | ').slice(0, 900);
+}
+
 function run(cmd, args, options = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    const finalArgs = cmd === 'ffmpeg' ? ['-hide_banner', '-nostats', ...args] : args;
+    if (process.env.RENDER_DEBUG === 'on') console.log(`[render] ${cmd} ${finalArgs.join(' ')}`);
+    const { timeoutMs = Number(process.env.FFMPEG_TIMEOUT_MS) || 240000, ...spawnOptions } = options;
+    const child = spawn(cmd, finalArgs, { ...spawnOptions, stdio: ['ignore', 'pipe', 'pipe'] });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
-    child.stderr.on('data', (d) => (stderr = (stderr + d).slice(-4000)));
+    // simpan bagian awal (biasanya berisi penyebab) dan bagian akhir
+    let head = '';
+    child.stderr.on('data', (d) => {
+      if (head.length < 3000) head += d;
+      stderr = (stderr + d).slice(-4000);
+    });
     child.on('error', (err) => {
+      clearTimeout(timer);
       if (err.code === 'ENOENT') {
         reject(new Error(`Perintah "${cmd}" tidak ditemukan. Pasang FFmpeg dan pastikan ada di PATH.`));
       } else {
@@ -59,8 +112,10 @@ function run(cmd, args, options = {}) {
       }
     });
     child.on('close', (code) => {
-      if (code === 0) resolve({ stdout, stderr });
-      else reject(new Error(`${cmd} gagal (kode ${code}): ${stderr.slice(-600)}`));
+      clearTimeout(timer);
+      if (timedOut) reject(new Error(`${cmd} dihentikan karena lebih dari ${Math.round(timeoutMs / 1000)} detik tanpa selesai (file input mungkin rusak).`));
+      else if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(`${cmd} gagal (kode ${code}): ${summarizeError(head + '\n' + stderr)}`));
     });
   });
 }
@@ -193,108 +248,167 @@ async function textFilters({ lines, style, size, dur, workDir, fontPath, y0, nam
 
 // ---------- satu potongan ----------
 
-async function renderSegment({ clip, file, index, workDir, fontPath, logoPath }) {
+// Menghitung bagian klip yang dipakai dan durasinya. Dipisah supaya total durasi diketahui
+// sebelum render (dibutuhkan bar progres).
+async function planClip(clip, file) {
   const { duration: fileDuration, hasAudio } = await probe(file);
   if (!fileDuration) throw new Error(`Durasi klip ${clip.clipId} tidak terbaca.`);
-
   const start = Math.min(
     Math.max(Number(clip.startSeconds) || 0, 0),
     Math.max(fileDuration - MIN_SEGMENT_SECONDS, 0),
   );
   const end = Math.min(Number(clip.endSeconds) || fileDuration, fileDuration);
   const dur = Math.max(end - start, MIN_SEGMENT_SECONDS);
+  return { start, dur, hasAudio };
+}
+
+async function renderSegment({ clip, file, plan, index, offset, total, workDir, fontPath, logoPath, mode = 'full' }) {
+  const { start, dur, hasAudio } = plan;
+  const durS = dur.toFixed(3);
+  const isFull = mode === 'full';
+  const hasMotion = mode === 'full' || mode === 'safe';
+  const hasText = mode !== 'bare';
+  const useLogo = isFull && Boolean(logoPath);
 
   const knownEffects = ['zoom_in', 'zoom_out', 'punch', 'pan', 'shake', 'none'];
-  const effect = knownEffects.includes(clip.effect)
-    ? clip.effect
-    : AUTO_EFFECTS[index % AUTO_EFFECTS.length];
+  const effect = !hasMotion
+    ? 'none'
+    : knownEffects.includes(clip.effect)
+      ? clip.effect
+      : AUTO_EFFECTS[index % AUTO_EFFECTS.length];
 
   const filters = [
     `fps=${FPS}`,
     `scale=${WIDTH}:${HEIGHT}:force_original_aspect_ratio=increase`,
     `crop=${WIDTH}:${HEIGHT}`,
+    // rekaman ponsel bisa 10-bit atau HDR: samakan ke 8-bit dulu supaya filter di bawah aman
+    'format=yuv420p',
     ...motionFilters(effect, dur, index),
-    // warna lebih hangat dan hidup supaya makanan menggugah
-    'eq=contrast=1.08:saturation=1.3:brightness=0.02',
-    'colorbalance=rs=0.04:bs=-0.04:rm=0.03:bm=-0.03',
-    'vignette=PI/6',
-    'setsar=1',
   ];
+  if (hasMotion) {
+    // warna lebih hangat dan hidup supaya makanan menggugah
+    filters.push(
+      'eq=contrast=1.08:saturation=1.3:brightness=0.02',
+      'colorbalance=rs=0.04:bs=-0.04:rm=0.03:bm=-0.03',
+      'vignette=PI/6',
+    );
+  }
+  filters.push('setsar=1');
   const audioFilters = ['aformat=sample_rates=44100:channel_layouts=stereo'];
 
-  if (clip.transition === 'flash') {
+  // Potongan pertama tidak diberi transisi masuk, karena tidak ada potongan sebelumnya.
+  let transition = index === 0 ? 'cut' : clip.transition;
+  if (!isFull && (transition === 'slide' || transition === 'flash')) transition = 'cut';
+  if (mode === 'minimal' || mode === 'bare') transition = 'cut';
+  if (transition === 'flash') {
     filters.push(`fade=t=in:st=0:d=${FLASH_SECONDS}:color=white`);
-  } else if (clip.transition === 'fade' && dur >= 1) {
+  } else if (transition === 'slide') {
+    // video meluncur masuk dari kanan: kanvas 2x lebar [gelap | video], jendela crop bergeser ke kanan
+    filters.push(
+      `pad=w=iw*2:h=ih:x=iw:y=0:color=${DARK}`,
+      `crop=w=iw/2:h=ih:x='(iw/2)*(1-pow(1-min(t/${SLIDE_SECONDS},1),3))':y=0`,
+      'setsar=1',
+    );
+  } else if (transition === 'fade' && dur >= 1) {
     const fadeOutAt = (dur - FADE_SECONDS).toFixed(3);
     filters.push(`fade=t=in:st=0:d=${FADE_SECONDS}`, `fade=t=out:st=${fadeOutAt}:d=${FADE_SECONDS}`);
     audioFilters.push(`afade=t=in:st=0:d=${FADE_SECONDS}`, `afade=t=out:st=${fadeOutAt}:d=${FADE_SECONDS}`);
   }
 
-  // Filter yang digambar di atas logo (teks, lencana). Logo ditempel sebelum bagian ini.
+  // Filter yang digambar di atas logo dan bar (teks, lencana).
   const post = [];
 
-  // label merek di pojok atas: logo kalau ada, kalau tidak teks "JO TOAST"
-  if (!logoPath) {
-    await writeFile(path.join(workDir, `brand${index}.txt`), BRAND.tag, 'utf8');
-    post.push(
-      `drawtext=fontfile='${filterPath(fontPath)}':textfile='brand${index}.txt':expansion=none` +
-        ':fontsize=26:fontcolor=white@0.85:borderw=3:bordercolor=black@0.6:x=36:y=60',
-    );
+  if (hasText) {
+    // label merek di pojok atas: logo kalau ada, kalau tidak teks "JO TOAST"
+    if (!useLogo) {
+      await writeFile(path.join(workDir, `brand${index}.txt`), BRAND.tag, 'utf8');
+      post.push(
+        `drawtext=fontfile='${filterPath(fontPath)}':textfile='brand${index}.txt':expansion=none` +
+          `:fontsize=26:fontcolor=white@0.85:borderw=3:bordercolor=black@0.6:x=36:y=${LOGO_CORNER.y + 12}`,
+      );
+    }
+
+    // teks utama: potongan pertama jadi "hook" yang lebih besar dan berkotak kuning.
+    // Blok teks diberi jangkar di zona aman: bagian bawahnya tidak melewati SAFE_BOTTOM.
+    const isHook = index === 0;
+    const lines = wrapMax3(clip.overlayText, isHook ? 13 : 15);
+    if (lines.length) {
+      const size = isHook ? 66 : 62;
+      const style = isHook ? 'sticker' : 'outline';
+      const lh = Math.round(size * (style === 'sticker' ? 1.5 : 1.22));
+      const blockH = (lines.length - 1) * lh + Math.round(size * 1.25);
+      const y0 = Math.max(Math.round(HEIGHT * SAFE_BOTTOM - blockH), Math.round(HEIGHT * 0.4));
+      post.push(
+        ...(await textFilters({ lines, style, size, dur, workDir, fontPath, y0, name: `text${index}` })),
+      );
+    }
+
+    // lencana harga atau label khusus (opsional), misalnya "Rp8.000"
+    if (clip.badge) {
+      const [badgeLine] = wrapMax3(clip.badge, 16);
+      await writeFile(path.join(workDir, `badge${index}.txt`), badgeLine, 'utf8');
+      const d = num(dur);
+      const inP = 'min(max((t-0.5)/0.3,0),1)';
+      post.push(
+        `drawtext=fontfile='${filterPath(fontPath)}':textfile='badge${index}.txt':expansion=none` +
+          `:fontsize=46:fontcolor=white:box=1:boxcolor=${RED}:boxborderw=14` +
+          `:x='w-text_w-40-80*pow(1-${inP},3)':y=${Math.round(HEIGHT * 0.17)}` +
+          `:alpha='${inP}*min(max((${d}-0.2-t)/0.2,0),1)'`,
+      );
+    }
   }
 
-  // teks utama: potongan pertama jadi "hook" yang lebih besar dan berkotak kuning
-  const isHook = index === 0;
-  const lines = wrapMax3(clip.overlayText, isHook ? 14 : 16);
-  if (lines.length) {
-    post.push(
-      ...(await textFilters({
-        lines,
-        style: isHook ? 'sticker' : 'outline',
-        size: isHook ? 66 : 62,
-        dur,
-        workDir,
-        fontPath,
-        y0: Math.round(HEIGHT * 0.6),
-        name: `text${index}`,
-      })),
-    );
+  // ----- susun input dan graf filter -----
+  const args = ['-y', '-ss', start.toFixed(3), '-t', durS, '-i', file];
+  let audioIn = '0:a';
+  let nextIdx = 1;
+  if (!hasAudio) {
+    args.push('-f', 'lavfi', '-t', durS, '-i', 'anullsrc=r=44100:cl=stereo');
+    audioIn = '1:a';
+    nextIdx = 2;
+  }
+  let logoIdx = null;
+  if (useLogo) {
+    args.push('-loop', '1', '-i', logoPath);
+    logoIdx = nextIdx;
   }
 
-  // lencana harga atau label khusus (opsional), misalnya "Rp8.000"
-  if (clip.badge) {
-    const [badgeLine] = wrapMax3(clip.badge, 16);
-    await writeFile(path.join(workDir, `badge${index}.txt`), badgeLine, 'utf8');
-    const d = num(dur);
-    const inP = 'min(max((t-0.5)/0.3,0),1)';
-    post.push(
-      `drawtext=fontfile='${filterPath(fontPath)}':textfile='badge${index}.txt':expansion=none` +
-        `:fontsize=46:fontcolor=white:box=1:boxcolor=${RED}:boxborderw=14` +
-        `:x='w-text_w-40-80*pow(1-${inP},3)':y=${Math.round(HEIGHT * 0.14)}` +
-        `:alpha='${inP}*min(max((${d}-0.2-t)/0.2,0),1)'`,
+  const g = [`[0:v]${filters.join(',')}[base]`];
+  let cur = 'base';
+  if (useLogo) {
+    g.push(
+      `[${logoIdx}:v]scale=w=${LOGO_CORNER.w}:h=${LOGO_CORNER.h}:force_original_aspect_ratio=decrease,format=rgba[lg]`,
+      `[${cur}][lg]overlay=x=${LOGO_CORNER.x}:y=${LOGO_CORNER.y}:format=auto[vlogo]`,
     );
+    cur = 'vlogo';
+  }
+  if (isFull && process.env.PROGRESS_BAR !== 'off' && total > 0) {
+    g.push(
+      `color=c=${ACCENT}:s=${WIDTH}x${BAR_H}:r=${FPS}:d=${durS}[bar]`,
+      `[${cur}][bar]overlay=x='w*((${num(offset)}+t)/${num(total)}-1)':y=${HEIGHT - BAR_H}:format=auto[vbar]`,
+    );
+    cur = 'vbar';
+  }
+  g.push(`[${cur}]${[...post, 'null'].join(',')}[vout]`);
+
+  // suara: efek "whoosh" pendek di awal potongan yang memakai transisi slide atau flash
+  g.push(`[${audioIn}]${audioFilters.join(',')}[a0]`);
+  const useSfx = isFull && process.env.SFX !== 'off' && (transition === 'slide' || transition === 'flash');
+  if (useSfx) {
+    g.push(
+      'anoisesrc=d=0.3:c=pink:r=44100:a=0.7,aformat=sample_rates=44100:channel_layouts=stereo,' +
+        `highpass=f=300,afade=t=in:d=0.1,afade=t=out:st=0.1:d=0.2,volume=0.5,apad=whole_dur=${durS}[sfx]`,
+      '[a0][sfx]amix=inputs=2:duration=first:dropout_transition=0,volume=2[aout]',
+    );
+  } else {
+    g.push('[a0]anull[aout]');
   }
 
   const out = `seg${index}.mp4`;
-  const args = ['-y', '-ss', start.toFixed(3), '-t', dur.toFixed(3), '-i', file];
-  if (!hasAudio) args.push('-f', 'lavfi', '-t', dur.toFixed(3), '-i', 'anullsrc=r=44100:cl=stereo');
-
-  let videoArgs;
-  if (logoPath) {
-    const logoIdx = hasAudio ? 1 : 2;
-    args.push('-loop', '1', '-i', logoPath);
-    const graph =
-      `[0:v]${filters.join(',')}[base];` +
-      `[${logoIdx}:v]scale=w=${LOGO_CORNER.w}:h=${LOGO_CORNER.h}:force_original_aspect_ratio=decrease,format=rgba[lg];` +
-      `[base][lg]overlay=x=${LOGO_CORNER.x}:y=${LOGO_CORNER.y}:format=auto,${[...post, 'null'].join(',')}[vout]`;
-    videoArgs = ['-filter_complex', graph, '-map', '[vout]'];
-  } else {
-    videoArgs = ['-map', '0:v:0', '-vf', [...filters, ...post].join(',')];
-  }
-
   args.push(
-    ...videoArgs, '-map', hasAudio ? '0:a:0' : '1:a:0',
-    '-af', audioFilters.join(','),
-    '-t', dur.toFixed(3),
+    '-filter_complex', g.join(';'),
+    '-map', '[vout]', '-map', '[aout]',
+    '-t', durS,
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-pix_fmt', 'yuv420p', '-r', String(FPS),
     '-threads', '2',
     '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
@@ -302,6 +416,26 @@ async function renderSegment({ clip, file, index, workDir, fontPath, logoPath })
   );
   await run('ffmpeg', args, { cwd: workDir });
   return { file: out, duration: dur };
+}
+
+// Mencoba tiap tingkat render sampai ada yang berhasil. Mengembalikan null kalau semuanya gagal.
+async function renderSegmentSafely(params) {
+  const forced = process.env.RENDER_MODE;
+  const startAt = Math.max(MODES.indexOf(forced), 0);
+  let lastError;
+  for (const mode of MODES.slice(startAt)) {
+    try {
+      const seg = await renderSegment({ ...params, mode });
+      if (mode !== 'full') {
+        console.warn(`[render] potongan ${params.index + 1} dirender dengan mode "${mode}"`);
+      }
+      return { seg, mode };
+    } catch (err) {
+      lastError = err;
+      console.warn(`[render] potongan ${params.index + 1} gagal di mode "${mode}": ${err.message}`);
+    }
+  }
+  return { seg: null, error: lastError };
 }
 
 // ---------- kartu penutup (logo, slogan, alamat) ----------
@@ -371,9 +505,22 @@ async function renderOutro({ outro, index, workDir, fontPath, logoPath }) {
   return { file: out, duration: dur };
 }
 
+// Kartu penutup: coba dengan logo, lalu tanpa logo. Kalau tetap gagal, dilewati dan video tetap jadi.
+async function renderOutroSafely(params) {
+  const attempts = params.logoPath ? [params.logoPath, null] : [null];
+  for (const logoPath of attempts) {
+    try {
+      return await renderOutro({ ...params, logoPath });
+    } catch (err) {
+      console.warn(`[render] kartu penutup gagal${logoPath ? ' (dengan logo)' : ''}: ${err.message}`);
+    }
+  }
+  return null;
+}
+
 // ---------- musik latar (opsional) ----------
 
-async function addMusic({ videoPath, musicPath, totalSeconds, workDir }) {
+async function addMusic({ videoPath, musicPath, totalSeconds, workDir, musicVolume = 0.22 }) {
   const mixed = 'mixed.mp4';
   const fadeOutAt = Math.max(totalSeconds - 1.2, 0).toFixed(2);
   await run(
@@ -381,7 +528,7 @@ async function addMusic({ videoPath, musicPath, totalSeconds, workDir }) {
     [
       '-y', '-i', videoPath, '-stream_loop', '-1', '-i', musicPath,
       '-filter_complex',
-      `[1:a]volume=0.22,afade=t=in:d=0.8,afade=t=out:st=${fadeOutAt}:d=1.2[m];` +
+      `[1:a]volume=${musicVolume},afade=t=in:d=0.8,afade=t=out:st=${fadeOutAt}:d=1.2[m];` +
         '[0:a][m]amix=inputs=2:duration=first:dropout_transition=0[mix];[mix]volume=2[a]',
       '-map', '0:v:0', '-map', '[a]',
       '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-t', num(totalSeconds),
@@ -392,18 +539,60 @@ async function addMusic({ videoPath, musicPath, totalSeconds, workDir }) {
   return path.join(workDir, mixed);
 }
 
+// ---------- suara narasi (opsional) ----------
+
+// Mencampur narasi ke suara video. Suara asli (dapur) otomatis mengecil saat narasi bicara.
+// Kalau narasi lebih panjang dari video, dipercepat sedikit (maksimal 1,3x), sisanya dipotong.
+async function addVoiceover({ videoPath, voicePath, totalSeconds, workDir }) {
+  const { duration: voiceDuration } = await probe(voicePath);
+  if (!voiceDuration) throw new Error('Durasi file narasi tidak terbaca.');
+  const delay = 0.35;
+  const room = Math.max(totalSeconds - delay - OUTRO_SECONDS * 0.5, 1);
+  const tempo = voiceDuration > room ? Math.min(voiceDuration / room, 1.3) : 1;
+  const mixed = 'voiced.mp4';
+  const tempoFilter = tempo > 1.001 ? `atempo=${tempo.toFixed(3)},` : '';
+  await run(
+    'ffmpeg',
+    [
+      '-y', '-i', videoPath, '-i', voicePath,
+      '-filter_complex',
+      `[1:a]${tempoFilter}aformat=sample_rates=44100:channel_layouts=stereo,` +
+        `adelay=${Math.round(delay * 1000)}|${Math.round(delay * 1000)},volume=1.6,` +
+        `apad=whole_dur=${num(totalSeconds)},atrim=0:${num(totalSeconds)},asplit=2[v1][v2];` +
+        '[0:a][v1]sidechaincompress=threshold=0.02:ratio=10:attack=10:release=400[bed];' +
+        '[bed][v2]amix=inputs=2:duration=first:dropout_transition=0,volume=2[a]',
+      '-map', '0:v:0', '-map', '[a]',
+      '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-t', num(totalSeconds),
+      mixed,
+    ],
+    { cwd: workDir },
+  );
+  // Pastikan suara hasil campuran sepanjang video. Kalau lebih pendek, narasi dibatalkan supaya video tidak sunyi.
+  const mixedPath = path.join(workDir, mixed);
+  const check = await run('ffprobe', [
+    '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=duration', '-of', 'csv=p=0', mixedPath,
+  ]);
+  const audioSeconds = Number.parseFloat(check.stdout.trim()) || 0;
+  if (audioSeconds < totalSeconds - 0.5) {
+    throw new Error(`suara hasil campuran hanya ${audioSeconds.toFixed(1)} dari ${totalSeconds.toFixed(1)} detik`);
+  }
+  return mixedPath;
+}
+
 // ---------- fungsi utama ----------
 
 /**
  * @param {object} opts
  * @param {{clips: Array, outro?: object|false}} opts.concept  EditingConcept.
- *   Tiap clip: clipId, startSeconds, endSeconds, overlayText, transition ('cut'|'fade'|'flash'),
+ *   Tiap clip: clipId, startSeconds, endSeconds, overlayText, transition ('cut'|'fade'|'flash'|'slide'),
  *   dan yang opsional: effect ('zoom_in'|'zoom_out'|'punch'|'pan'|'shake'|'none'), badge (teks lencana).
  * @param {Record<string,string>} opts.clipFiles  peta clipId -> path file video
  * @param {string} opts.outPath  path MP4 hasil
- * @param {string} [opts.musicPath]  file musik latar (default: env MUSIC_PATH). Kosong = tanpa musik.
+ * @param {string} [opts.musicPath]  file musik latar (default: env MUSIC_PATH atau assets/music.mp3). Tidak ada file = tanpa musik.
  * @param {string} [opts.logoPath]  file logo PNG transparan (default: env LOGO_PATH atau assets/logo.png).
  *   Kalau file tidak ada, dipakai teks "JO TOAST".
+ * @param {string} [opts.voiceoverPath]  file suara narasi (wav/mp3). Kosong atau gagal diproses = video tanpa narasi.
+ * Env untuk diagnosis: RENDER_MODE (full|safe|minimal|bare) memaksa tingkat awal, RENDER_DEBUG=on mencetak perintah FFmpeg.
  * @returns {Promise<{outPath: string, durationSeconds: number, segments: number}>}
  */
 export async function renderVideo({
@@ -411,8 +600,9 @@ export async function renderVideo({
   clipFiles,
   outPath,
   fontPath = defaultFontPath(),
-  musicPath = process.env.MUSIC_PATH,
+  musicPath = process.env.MUSIC_PATH || DEFAULT_MUSIC,
   logoPath = defaultLogoPath(),
+  voiceoverPath = null,
 }) {
   const clips = concept?.clips ?? [];
   if (clips.length === 0) throw new Error('Konsep editing tidak punya potongan klip.');
@@ -425,28 +615,51 @@ export async function renderVideo({
     if (!existsSync(f)) throw new Error(`File tidak ditemukan: ${f}`);
   }
   const useMusic = Boolean(musicPath) && existsSync(musicPath);
-  const logo = resolveLogo(logoPath);
+  const logo = await resolveLogo(logoPath);
 
   const workDir = await mkdtemp(path.join(os.tmpdir(), 'jotoast-render-'));
   try {
+    // rencanakan semua potongan dulu supaya total durasi diketahui (untuk bar progres)
+    const plans = [];
+    for (const c of clips) plans.push(await planClip(c, path.resolve(clipFiles[c.clipId])));
+    const total = plans.reduce((sum, p) => sum + p.dur, 0);
+
     const segments = [];
+    let offset = 0;
+    let lastError;
     for (let i = 0; i < clips.length; i += 1) {
       // satu per satu supaya pemakaian RAM tetap rendah
-      segments.push(
-        await renderSegment({
-          clip: clips[i],
-          file: path.resolve(clipFiles[clips[i].clipId]),
-          index: i,
-          workDir,
-          fontPath,
-          logoPath: logo,
-        }),
-      );
+      const { seg, error } = await renderSegmentSafely({
+        clip: clips[i],
+        file: path.resolve(clipFiles[clips[i].clipId]),
+        plan: plans[i],
+        index: i,
+        offset,
+        total,
+        workDir,
+        fontPath,
+        logoPath: logo,
+      });
+      if (seg) {
+        segments.push(seg);
+        offset += plans[i].dur;
+      } else {
+        lastError = error;
+        console.warn(`[render] potongan ${i + 1} dilewati karena semua mode gagal`);
+      }
+    }
+    if (segments.length === 0) {
+      throw new Error(`Semua potongan gagal dirender. ${lastError ? lastError.message : ''}`);
     }
     if (concept.outro !== false && process.env.OUTRO !== 'off') {
-      segments.push(
-        await renderOutro({ outro: concept.outro, index: clips.length, workDir, fontPath, logoPath: logo }),
-      );
+      const outroSeg = await renderOutroSafely({
+        outro: concept.outro,
+        index: clips.length,
+        workDir,
+        fontPath,
+        logoPath: logo,
+      });
+      if (outroSeg) segments.push(outroSeg);
     }
 
     const listBody = segments.map((s) => `file '${s.file}'`).join('\n');
@@ -456,20 +669,60 @@ export async function renderVideo({
     const finalPath = path.resolve(outPath);
     await mkdir(path.dirname(finalPath), { recursive: true });
 
-    const joined = useMusic ? 'joined.mp4' : finalPath;
     await run(
       'ffmpeg',
-      ['-y', '-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', '-movflags', '+faststart', joined],
+      ['-y', '-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', 'joined.mp4'],
       { cwd: workDir },
     );
+    let source = path.join(workDir, 'joined.mp4');
+    let voiced = false;
+    if (voiceoverPath && existsSync(voiceoverPath)) {
+      try {
+        source = await addVoiceover({
+          videoPath: source,
+          voicePath: path.resolve(voiceoverPath),
+          totalSeconds,
+          workDir,
+        });
+        voiced = true;
+      } catch (err) {
+        console.warn(`[render] narasi dilewati: ${err.message}`);
+      }
+    }
     if (useMusic) {
-      const mixed = await addMusic({
-        videoPath: path.join(workDir, joined),
-        musicPath: path.resolve(musicPath),
-        totalSeconds,
-        workDir,
-      });
-      await run('ffmpeg', ['-y', '-i', mixed, '-c', 'copy', '-movflags', '+faststart', finalPath], { cwd: workDir });
+      try {
+        source = await addMusic({
+          videoPath: source,
+          musicPath: path.resolve(musicPath),
+          totalSeconds,
+          workDir,
+          musicVolume: voiced ? 0.12 : 0.22,
+        });
+      } catch (err) {
+        console.warn(`[render] musik dilewati: ${err.message}`);
+      }
+    }
+    const copyOnly = () =>
+      run('ffmpeg', ['-y', '-i', source, '-c', 'copy', '-movflags', '+faststart', finalPath], { cwd: workDir });
+    if (process.env.AUDIO_NORMALIZE === 'off') {
+      await copyOnly();
+    } else {
+      try {
+        // samakan kerasnya suara (standar media sosial sekitar -14 LUFS), supaya antarpotongan tidak timpang
+        await run(
+          'ffmpeg',
+          [
+            '-y', '-i', source, '-c:v', 'copy',
+            '-af', 'loudnorm=I=-14:TP=-1.5:LRA=9',
+            '-c:a', 'aac', '-b:a', '160k', '-ar', '44100', '-ac', '2',
+            '-movflags', '+faststart', finalPath,
+          ],
+          { cwd: workDir },
+        );
+      } catch (err) {
+        console.warn(`[render] normalisasi suara dilewati: ${err.message}`);
+        await copyOnly();
+      }
     }
 
     return {

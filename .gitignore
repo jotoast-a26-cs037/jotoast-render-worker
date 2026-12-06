@@ -4,3 +4,4 @@ out/
 *.log
 samples/
 tmp/
+assets/*.mp3

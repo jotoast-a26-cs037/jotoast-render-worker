@@ -24,6 +24,7 @@ try {
 }
 
 const { renderVideo } = await import('./render.js');
+const { synthesizeVoiceover } = await import('./tts.js');
 const storage = await import('./storage.js');
 
 const PORT = Number(process.env.PORT) || 3001;
@@ -59,13 +60,40 @@ async function resolveClipFile(sourceKey, tmpDir) {
   return local;
 }
 
+// Teks narasi boleh dikirim sebagai voiceoverText, script, di dalam concept, atau di dalam meta.
+function pickVoiceText(body) {
+  const { concept, meta = {} } = body;
+  const raw = body.voiceoverText ?? body.script ?? concept?.script ?? concept?.voiceoverScript ?? meta.script ?? meta.voiceoverText;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+// Membuat suara narasi. Kalau gagal atau dimatikan, video tetap dirender tanpa narasi.
+async function makeVoiceover(text, tmpDir) {
+  if (process.env.VOICEOVER === 'off') return null;
+  if (!text) {
+    console.warn('[voiceover] tidak ada naskah di permintaan, video tanpa narasi.');
+    return null;
+  }
+  try {
+    const started = Date.now();
+    const file = await synthesizeVoiceover(text, path.join(tmpDir, 'voiceover.wav'));
+    console.log(`[voiceover] selesai dalam ${((Date.now() - started) / 1000).toFixed(1)} detik`);
+    return file;
+  } catch (err) {
+    console.warn(`[voiceover] dilewati: ${err.message}`);
+    return null;
+  }
+}
+
 async function handleRender(req, res) {
   let data = '';
   for await (const chunk of req) data += chunk;
-  const { concept, meta = {} } = JSON.parse(data);
+  const body = JSON.parse(data);
+  const { concept, meta = {} } = body;
   const clips = concept?.clips ?? [];
   if (!clips.length) return send(res, 400, { error: 'Konsep tidak punya klip.' });
   if (clips.some((c) => !c.sourceKey)) return send(res, 400, { error: 'sourceKey kosong.' });
+  const voiceText = pickVoiceText(body);
 
   const name = `${randomUUID()}.mp4`;
   const outPath = path.join(OUT_DIR, name);
@@ -74,12 +102,13 @@ async function handleRender(req, res) {
     try {
       const clipFiles = {};
       for (const c of clips) clipFiles[c.clipId] = await resolveClipFile(c.sourceKey, tmpDir);
-      const result = await renderVideo({ concept, clipFiles, outPath });
+      const voiceoverPath = await makeVoiceover(voiceText, tmpDir);
+      const result = await renderVideo({ concept, clipFiles, outPath, voiceoverPath });
       let videoUrl = `http://localhost:${PORT}/results/${name}`;
       if (storage.storageEnabled()) {
         videoUrl = await storage.uploadFile(storage.resultObjectPath(meta, name), outPath, 'video/mp4');
       }
-      return { videoUrl, durationSeconds: result.durationSeconds };
+      return { videoUrl, durationSeconds: result.durationSeconds, voiceover: Boolean(voiceoverPath) };
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
@@ -116,4 +145,5 @@ http
   .listen(PORT, '127.0.0.1', () => {
     console.log(`Render worker di http://localhost:${PORT}`);
     console.log(storage.storageEnabled() ? '[storage] Supabase aktif.' : '[storage] Supabase mati, memakai folder lokal.');
+    console.log(process.env.VOICEOVER === 'off' ? '[voiceover] mati.' : '[voiceover] aktif (butuh GEMINI_API_KEY).');
   });
