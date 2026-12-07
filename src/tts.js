@@ -1,4 +1,6 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile, copyFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 const DEFAULT_MODEL = 'gemini-3.8-flash-lite-tts';
@@ -38,7 +40,7 @@ function pcmToWav(pcm, sampleRate = 24000) {
  * Mengembalikan path file, atau melempar error (pemanggil sebaiknya menangkapnya dan lanjut tanpa narasi).
  * Env: GEMINI_API_KEY (wajib), TTS_MODEL, TTS_VOICE, TTS_BASE_URL (untuk uji).
  */
-export async function synthesizeVoiceover(text, outPath, options = {}) {
+async function synthesizeOnce(text, outPath, options = {}) {
   const {
     apiKey = process.env.GEMINI_API_KEY,
     model = process.env.TTS_MODEL || DEFAULT_MODEL,
@@ -73,7 +75,8 @@ export async function synthesizeVoiceover(text, outPath, options = {}) {
       if (!res.ok) {
         const detail = (await res.text()).replace(/\s+/g, ' ').slice(0, 300);
         const err = new Error(`TTS gagal (HTTP ${res.status}): ${detail}`);
-        err.retryable = res.status === 429 || res.status >= 500;
+        err.status = res.status;
+        err.retryable = res.status >= 500;
         throw err;
       }
       const json = await res.json();
@@ -95,6 +98,59 @@ export async function synthesizeVoiceover(text, outPath, options = {}) {
       const retryable = err.retryable || err.name === 'TimeoutError' || err.name === 'TypeError';
       if (!retryable || attempt === retries) break;
       await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
+
+// ---------- model cadangan + cache narasi ----------
+
+const FALLBACK_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.1-flash-tts', 'gemini-2.5-flash-tts'];
+
+/**
+ * Pintu masuk yang dipakai server: cek simpanan dulu (tanpa kuota), lalu coba model satu per satu.
+ * Env opsional: TTS_MODELS (daftar dipisah koma, menggantikan bawaan), TTS_CACHE=off, TTS_CACHE_DIR.
+ */
+export async function synthesizeVoiceover(text, outPath, options = {}) {
+  const script = cleanScript(text);
+  if (!script) throw new Error('Naskah kosong, tidak ada yang dibacakan.');
+  const voice = options.voice || process.env.TTS_VOICE || DEFAULT_VOICE;
+
+  const cacheOn = process.env.TTS_CACHE !== 'off';
+  const cacheDir = path.resolve(process.env.TTS_CACHE_DIR || '.tts-cache');
+  const key = createHash('sha1').update(`${voice}|${script}`).digest('hex');
+  const cached = path.join(cacheDir, `${key}.wav`);
+  if (cacheOn && existsSync(cached)) {
+    await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
+    await copyFile(cached, outPath);
+    console.log('[voiceover] memakai narasi dari simpanan (tidak memakai kuota)');
+    return outPath;
+  }
+
+  const listed = process.env.TTS_MODELS
+    ? process.env.TTS_MODELS.split(',')
+    : [process.env.TTS_MODEL || DEFAULT_MODEL, ...FALLBACK_MODELS];
+  const models = options.model ? [options.model] : [...new Set(listed.map((m) => m.trim()).filter(Boolean))];
+
+  let lastError;
+  for (let i = 0; i < models.length; i += 1) {
+    try {
+      const file = await synthesizeOnce(text, outPath, { ...options, model: models[i] });
+      if (i > 0) console.log(`[voiceover] memakai model cadangan: ${models[i]}`);
+      if (cacheOn) {
+        try {
+          await mkdir(cacheDir, { recursive: true });
+          await copyFile(file, cached);
+        } catch (err) {
+          console.warn(`[voiceover] gagal menyimpan cache: ${err.message}`);
+        }
+      }
+      return file;
+    } catch (err) {
+      lastError = err;
+      console.warn(`[voiceover] model ${models[i]} gagal: ${String(err.message).slice(0, 160)}`);
+      if (err.status === 401 || err.status === 403) break; // masalah key, model lain tidak menolong
     }
   }
   throw lastError;

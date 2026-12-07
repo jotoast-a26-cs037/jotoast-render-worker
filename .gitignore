@@ -6,3 +6,10 @@ samples/
 tmp/
 assets/*.mp3
 assets/music/
+
+.tts-cache/
+
+.tts-cache/
+
+*.bak
+*.bak2
