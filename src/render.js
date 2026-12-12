@@ -19,6 +19,9 @@ const RED = '0xE63946';
 const SAFE_BOTTOM = 0.76; // teks utama tidak boleh melewati 72% tinggi layar (area bawah tertutup UI TikTok/IG)
 const BAR_H = 8; // tinggi bar progres di bawah
 const SLIDE_SECONDS = 0.28;
+const TEXT_TOP = 0.14; // teks utama menempel dari 14% tinggi layar ke bawah, supaya makanan di tengah tidak tertutup
+const STICKER_Y = 0.56; // stiker di sisi kiri, di atas maskot
+const BADGE_Y = 0.64; // lencana harga di sisi kanan
 
 // Tingkat render per potongan, dari paling lengkap ke paling sederhana.
 // full    : semua efek (logo, bar, whoosh, slide/flash, gerak kamera)
@@ -40,6 +43,32 @@ export const BRAND = {
   cta: 'MAMPIR SEKARANG!',
 };
 
+// Tombol di kartu penutup mengikuti tujuan promosi. Tujuan dibaca dari teks ajakan di potongan terakhir
+// ("Pesan via WA!", "Mampir Yuk!", "Cobain Yuk!"), jadi tidak perlu field baru di API.
+const CTA_BY_GOAL = { wa: 'PESAN VIA WA!', visit: 'MAMPIR SEKARANG!', try: 'COBAIN SEKARANG!' };
+
+export function goalFromText(text) {
+  const t = String(text || '').toLowerCase();
+  if (/\bwa\b|whatsapp|pesan|online/.test(t)) return 'wa';
+  if (/mampir|datang|toko|kunjung/.test(t)) return 'visit';
+  if (/coba/.test(t)) return 'try';
+  return null;
+}
+
+// Gaya teks utama, berganti tiap potongan. Potongan pertama (hook) selalu kuning bertepi tebal.
+const HOOK_STYLE = { fill: ACCENT, border: DARK, bw: 10 };
+const TEXT_STYLES = [
+  { fill: 'white', border: DARK, bw: 8 },
+  { fill: 'white', box: RED, boxw: 14 },
+  { fill: ACCENT, border: DARK, bw: 8 },
+  { fill: DARK, box: ACCENT, boxw: 14 },
+];
+const STICKER_STYLES = [
+  { fill: 'white', box: RED },
+  { fill: ACCENT, box: DARK },
+  { fill: DARK, box: 'white' },
+];
+
 // Encode potongan: kualitas lebih tinggi dari sebelumnya (bitrate dibatasi supaya file tetap ringan).
 const VIDEO_ENC = [
   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(Number(process.env.VIDEO_CRF) || 20),
@@ -50,8 +79,15 @@ const VIDEO_ENC = [
 // Kalau file tidak ada, tampilan kembali memakai teks "JO TOAST".
 const DEFAULT_MUSIC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'music.mp3');
 const DEFAULT_LOGO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'logo.png');
-const LOGO_CORNER = { w: 250, h: 150, x: 30, y: 118 }; // kotak maksimum logo kecil di pojok atas
-const LOGO_OUTRO = { w: 460, h: 300, top: 104 }; // kotak logo besar di kartu penutup
+// Logo kecil di pojok kiri bawah, di bawah blok teks (teks berhenti di SAFE_BOTTOM) dan di atas bar progres,
+// supaya tidak menutupi makanan. Isi env LOGO_POS=top untuk kembali ke pojok kiri atas.
+// Maskot/logo dibuat lebih besar dan memantul pelan (matikan gerak dengan env LOGO_BOB=off).
+const LOGO_CORNER =
+  process.env.LOGO_POS === 'top'
+    ? { w: 220, h: 132, x: 30, y: 70 }
+    : { w: 250, h: 150, x: 28, y: Math.round(HEIGHT * SAFE_BOTTOM) - 24 };
+const LOGO_BOB = process.env.LOGO_BOB === 'off' ? 0 : 12; // tinggi pantulan (piksel)
+const LOGO_OUTRO = { w: 460, h: 300, top: 84 }; // kotak logo besar di kartu penutup
 
 // Musik: kalau ada folder assets/music berisi lagu, satu lagu dipilih acak tiap render.
 // Kalau folder itu tidak ada atau kosong, dipakai assets/music.mp3.
@@ -241,19 +277,44 @@ function motionFilters(effect, dur, index) {
 // ---------- teks beranimasi ----------
 
 // Ukuran huruf yang "memantul": mulai kecil, sedikit melewati ukuran akhir, lalu stabil.
-function popSize(size, t0, span = 0.22) {
+function popSize(size, t0, span = 0.28) {
   const p = `min(max((t-${t0})/${span},0),1)`;
-  return `${size}*(0.6+0.4*${p}+0.14*sin(${p}*PI))`;
+  return `${size}*(0.5+0.5*${p}+0.22*sin(${p}*PI))`;
+}
+
+// Lebar rata-rata huruf (dibanding ukuran font). Impact/Anton sempit, DejaVu lebar.
+function charWidth(fontPath) {
+  const f = String(fontPath).toLowerCase();
+  if (/impact|anton|bebas/.test(f)) return 0.5;
+  if (/arial/.test(f)) return 0.58;
+  return 0.68;
+}
+
+// Memecah teks jadi maksimal 3 baris yang muat di lebar layar; kalau tetap terlalu lebar, hurufnya dikecilkan.
+function fitText(text, size, fontPath, maxW = 620) {
+  const k = charWidth(fontPath);
+  const lines = wrapMax3(text, Math.max(Math.floor(maxW / (size * k)), 6));
+  const longest = Math.max(...lines.map((l) => l.length), 1);
+  return { lines, size: Math.max(Math.min(size, Math.floor(maxW / (longest * k))), 34) };
+}
+
+// Bagian gaya drawtext (warna isi, tepi, kotak, bayangan).
+function styleOpts(st, withShadow = true) {
+  let o = `:fontcolor=${st.fill}`;
+  if (st.bw) o += `:borderw=${st.bw}:bordercolor=${st.border}`;
+  if (st.box) o += `:box=1:boxcolor=${st.box}:boxborderw=${st.boxw || 14}`;
+  if (withShadow) o += ':shadowx=3:shadowy=4:shadowcolor=black@0.45';
+  return o;
 }
 
 /**
- * Satu drawtext per baris. Semua teks memakai gaya yang sama: kotak kuning, huruf gelap tebal.
- * Muncul dengan efek pop, berurutan (selisih 0,09 detik), lalu hilang bersama potongan.
- * Tidak ada fade-out, supaya kotak kuning tidak berubah jadi abu-abu saat transisi.
+ * Satu drawtext per baris. Gaya (warna, tepi, kotak) dipilih lewat style, berganti tiap potongan.
+ * Muncul dengan efek pop memantul, berurutan (selisih 0,09 detik), lalu hilang bersama potongan.
+ * Tidak ada fade-out, supaya kotak tidak berubah jadi abu-abu saat transisi.
  */
-async function textFilters({ lines, size, workDir, fontPath, y0, name, delay = 0.1 }) {
+async function textFilters({ lines, size, workDir, fontPath, y0, name, style, delay = 0.1 }) {
   const filters = [];
-  const lineHeight = Math.round(size * 1.38);
+  const lineHeight = Math.round(size * (style.box ? 1.38 : 1.22));
   for (let i = 0; i < lines.length; i += 1) {
     const file = `${name}_${i}.txt`;
     await writeFile(path.join(workDir, file), lines[i], 'utf8');
@@ -261,7 +322,7 @@ async function textFilters({ lines, size, workDir, fontPath, y0, name, delay = 0
     const y = `${y0 + i * lineHeight}+(${Math.round(size * 1.17)}-text_h)/2`;
     filters.push(
       `drawtext=fontfile='${filterPath(fontPath)}':textfile='${file}':expansion=none` +
-        `:fontsize='${popSize(size, t0)}':fontcolor=${DARK}:box=1:boxcolor=${ACCENT}:boxborderw=12` +
+        `:fontsize='${popSize(size, t0)}'${styleOpts(style)}` +
         `:x=(w-text_w)/2:y='${y}':enable='gte(t,${t0})'`,
     );
   }
@@ -448,31 +509,37 @@ async function renderSegment({ clip, prevClip, file, plan, index, offset, total,
       );
     }
 
-    // teks utama: potongan pertama jadi "hook" yang lebih besar dan berkotak kuning.
-    // Blok teks diberi jangkar di zona aman: bagian bawahnya tidak melewati SAFE_BOTTOM.
+    // teks utama: besar, bertepi tebal, di bagian atas layar (makanan di tengah tidak tertutup).
+    // Potongan pertama (hook) paling besar. Gaya berganti tiap potongan.
     const isHook = index === 0;
     // teks sama dengan potongan sebelumnya: tidak diulang
     const prevText = index > 0 ? String(prevClip?.overlayText || '').trim().toLowerCase() : '';
     const dupText = index > 0 && prevText && prevText === String(clip.overlayText || '').trim().toLowerCase();
-    const lines = dupText ? [] : wrapMax3(clip.overlayText, isHook ? 15 : 17);
-    if (lines.length) {
-      const size = isHook ? 60 : 54;
-      const lh = Math.round(size * 1.38);
-      const blockH = (lines.length - 1) * lh + Math.round(size * 1.25);
-      const y0 = Math.max(Math.round(HEIGHT * SAFE_BOTTOM - blockH), Math.round(HEIGHT * 0.4));
+    if (!dupText && String(clip.overlayText || '').trim()) {
+      const fit = fitText(clip.overlayText, isHook ? 88 : 72, fontPath);
+      const style = isHook ? HOOK_STYLE : TEXT_STYLES[(index - 1) % TEXT_STYLES.length];
       post.push(
-        ...(await textFilters({ lines, size, workDir, fontPath, y0, name: `text${index}` })),
+        ...(await textFilters({
+          lines: fit.lines,
+          size: fit.size,
+          workDir,
+          fontPath,
+          y0: Math.round(HEIGHT * TEXT_TOP),
+          name: `text${index}`,
+          style,
+        })),
       );
     }
 
-    // stiker kecil di sisi kiri: dari clip.sticker, atau "COBA YUK!" di potongan pertama
+    // stiker di sisi kiri: dari clip.sticker, atau "COBA YUK!" di potongan pertama. Warna berganti tiap potongan.
     const stickerText = process.env.STICKER === 'off' ? '' : String(clip.sticker || (isHook ? 'COBA YUK!' : '')).trim();
     if (stickerText) {
+      const st = STICKER_STYLES[index % STICKER_STYLES.length];
       await writeFile(path.join(workDir, `sticker${index}.txt`), stickerText.slice(0, 16), 'utf8');
       post.push(
         `drawtext=fontfile='${filterPath(fontPath)}':textfile='sticker${index}.txt':expansion=none` +
-          `:fontsize='${popSize(40, '0.45', 0.25)}':fontcolor=white:box=1:boxcolor=${RED}:boxborderw=14` +
-          `:x=36:y=${Math.round(HEIGHT * 0.3)}:enable='gte(t,0.45)'`,
+          `:fontsize='${popSize(44, '0.45', 0.3)}'${styleOpts({ ...st, boxw: 14 }, false)}` +
+          `:x=36:y=${Math.round(HEIGHT * STICKER_Y)}:enable='gte(t,0.45)'`,
       );
     }
 
@@ -485,7 +552,7 @@ async function renderSegment({ clip, prevClip, file, plan, index, offset, total,
       post.push(
         `drawtext=fontfile='${filterPath(fontPath)}':textfile='badge${index}.txt':expansion=none` +
           `:fontsize=46:fontcolor=white:box=1:boxcolor=${RED}:boxborderw=14` +
-          `:x='w-text_w-40-80*pow(1-${inP},3)':y=${Math.round(HEIGHT * 0.17)}` +
+          `:x='w-text_w-40-80*pow(1-${inP},3)':y=${Math.round(HEIGHT * BADGE_Y)}` +
           `:alpha='${inP}*min(max((${d}-0.2-t)/0.2,0),1)'`,
       );
     }
@@ -511,7 +578,9 @@ async function renderSegment({ clip, prevClip, file, plan, index, offset, total,
   if (useLogo) {
     g.push(
       `[${logoIdx}:v]scale=w=${LOGO_CORNER.w}:h=${LOGO_CORNER.h}:force_original_aspect_ratio=decrease,format=rgba[lg]`,
-      `[${cur}][lg]overlay=x=${LOGO_CORNER.x}:y=${LOGO_CORNER.y}:format=auto[vlogo]`,
+      LOGO_BOB > 0
+        ? `[${cur}][lg]overlay=x=${LOGO_CORNER.x}:y='${LOGO_CORNER.y}-${LOGO_BOB}*abs(sin(t*4.2))':format=auto[vlogo]`
+        : `[${cur}][lg]overlay=x=${LOGO_CORNER.x}:y=${LOGO_CORNER.y}:format=auto[vlogo]`,
     );
     cur = 'vlogo';
   }
@@ -585,8 +654,9 @@ async function renderSegmentSafely(params) {
 
 // ---------- kartu penutup (logo, slogan, alamat) ----------
 
-async function renderOutro({ outro, index, workDir, fontPath, logoPath }) {
-  const o = { ...BRAND, ...(typeof outro === 'object' && outro ? outro : {}) };
+async function renderOutro({ outro, goal, index, workDir, fontPath, logoPath }) {
+  // tombol mengikuti tujuan promosi; concept.outro.cta (kalau ada) tetap menang
+  const o = { ...BRAND, ...(CTA_BY_GOAL[goal] ? { cta: CTA_BY_GOAL[goal] } : {}), ...(typeof outro === 'object' && outro ? outro : {}) };
   const dur = OUTRO_SECONDS;
   const ff = filterPath(fontPath);
   const fit = (text, size, maxW = 650) => Math.min(size, Math.floor(maxW / (Math.max(String(text).length, 1) * 0.62)));
@@ -597,15 +667,16 @@ async function renderOutro({ outro, index, workDir, fontPath, logoPath }) {
   let y = logoPath ? top + lh + cardPad + 34 : 280;
   const parts = [
     { key: 'title', lines: logoPath ? [] : [o.title], size: 110, color: DARK, at: 0.1, gap: 30 },
-    { key: 'slogan', lines: wrapMax3(o.slogan, 24), size: 42, color: DARK, at: 0.35, gap: 26 },
-    { key: 'addr', lines: wrapMax3(o.address, 26), size: 36, color: DARK, at: 0.6, gap: 26 },
+    { key: 'slogan', lines: wrapMax3(o.slogan, 24), size: 48, color: DARK, at: 0.35, gap: 22 },
+    // alamat dibesarkan untuk ajakan datang, kontak WA dibesarkan untuk ajakan pesan
+    { key: 'addr', lines: wrapMax3(o.address, 26), size: goal === 'visit' ? 44 : 40, color: DARK, at: 0.6, gap: 22 },
     {
       key: 'contact',
       lines: String(o.contact).split('|').map((x) => x.trim()).filter(Boolean),
-      size: 46,
+      size: goal === 'wa' ? 62 : 54,
       color: RED,
       at: 0.8,
-      gap: 30,
+      gap: 26,
     },
   ].filter((p) => p.lines.length);
 
@@ -618,7 +689,7 @@ async function renderOutro({ outro, index, workDir, fontPath, logoPath }) {
       const inP = `min(max((t-${num(p.at)})/0.4,0),1)`;
       filters.push(
         `drawtext=fontfile='${ff}':textfile='${file}':expansion=none:fontsize=${size}` +
-          `:fontcolor=${p.color}:x=(w-text_w)/2:y='${y}+50*pow(1-${inP},3)':alpha='${inP}'`,
+          `:fontcolor=${p.color}:x=(w-text_w)/2:y='${y}+110*pow(1-${inP},3)':alpha='${inP}'`,
       );
       y += Math.round(size * 1.25);
     }
@@ -627,10 +698,12 @@ async function renderOutro({ outro, index, workDir, fontPath, logoPath }) {
 
   // tombol ajakan: kotak merah yang berdenyut pelan
   await writeFile(path.join(workDir, 'outro_cta.txt'), o.cta || BRAND.cta, 'utf8');
-  const ctaSize = fit(o.cta || BRAND.cta, 50, 560);
+  const ctaSize = fit(o.cta || BRAND.cta, 58, 580);
+  // tombol memantul masuk (pop), lalu berdenyut pelan
+  const ctaPop = 'min(max((t-1)/0.35,0),1)';
   filters.push(
     `drawtext=fontfile='${ff}':textfile='outro_cta.txt':expansion=none` +
-      `:fontsize='${ctaSize}*(1+0.05*sin((t-1)*9))':fontcolor=white:box=1:boxcolor=${RED}:boxborderw=20` +
+      `:fontsize='${ctaSize}*(0.5+0.5*${ctaPop}+0.22*sin(${ctaPop}*PI))*(1+0.04*sin(max(t-1.4,0)*9))':fontcolor=white:box=1:boxcolor=${RED}:boxborderw=20` +
       `:x=(w-text_w)/2:y=${y}:enable='gte(t,1.0)'`,
   );
 
@@ -775,6 +848,7 @@ export async function renderVideo({
 }) {
   let clips = concept?.clips ?? [];
   if (clips.length === 0) throw new Error('Konsep editing tidak punya potongan klip.');
+  const goal = goalFromText(clips[clips.length - 1].overlayText);
   if (!existsSync(fontPath)) {
     throw new Error(`Font tidak ditemukan: ${fontPath}. Atur FONT_PATH ke file .ttf yang ada.`);
   }
@@ -807,14 +881,15 @@ export async function renderVideo({
     // rencanakan semua potongan dulu supaya total durasi diketahui (untuk bar progres)
     let plans = [];
     for (const c of clips) plans.push(await planClip(c, path.resolve(clipFiles[c.clipId])));
-    // Buang potongan yang jauh lebih buram dari yang lain (maksimal 2, potongan pertama dan minimal 3 potongan dipertahankan).
+    // Buang potongan yang jauh lebih buram dari yang lain (maksimal 2; potongan pertama, potongan terakhir yang berisi ajakan,
+    // dan minimal 3 potongan dipertahankan).
     // Atur batasnya lewat SHARP_DROP (bawaan 0.4, isi 0 untuk mematikan).
     const dropRatio = process.env.SHARP_DROP === undefined ? 0.4 : Number(process.env.SHARP_DROP);
     if (dropRatio > 0 && plans.length >= 4) {
       const maxSharp = Math.max(...plans.map((p) => p.sharp || 0));
       const worst = plans
         .map((p, i) => ({ i, s: p.sharp || 0 }))
-        .filter((x) => x.i > 0 && x.s > 0 && x.s < maxSharp * dropRatio)
+        .filter((x) => x.i > 0 && x.i < plans.length - 1 && x.s > 0 && x.s < maxSharp * dropRatio)
         .sort((a, b) => a.s - b.s)
         .slice(0, Math.min(2, plans.length - 3));
       if (worst.length) {
@@ -857,6 +932,7 @@ export async function renderVideo({
     if (concept.outro !== false && process.env.OUTRO !== 'off') {
       const outroSeg = await renderOutroSafely({
         outro: concept.outro,
+        goal,
         index: clips.length,
         workDir,
         fontPath,
